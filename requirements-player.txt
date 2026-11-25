@@ -1,0 +1,8 @@
+python-osc
+numpy
+playsound==1.2.2
+PyAudio
+SpeechRecognition
+
+# only needed for MacOS
+pyobjc; sys_platform == "darwin"
