@@ -26,8 +26,10 @@ from pythonosc import udp_client
 import threading
 # speech recognition (default using google, requiring internet, and is very slow; hint: either do not use speech or switch to a local and faster recognizer, such as sphinx)
 import speech_recognition as sr
-import wave 
+import wave
 import numpy as np
+import subprocess  # built in: runs the Mac "say" command
+import queue       # built in: plays event sounds in order
 
 mode = ''
 debug = False
@@ -68,64 +70,165 @@ if __name__ == '__main__' :
     if (args.debug):
         debug = True
 
+# SOUNDS: change any sound here
+# -------------------------------------#
+# Which player am I?
+MY_NUMBER, MY_X = 1, 50       # p1: left paddle
+if mode == 'p2':
+    MY_NUMBER, MY_X = 2, 750  # p2: right paddle
+
+# HOW TO LISTEN
+#   PITCH  = ball height.  High beep = ball near the top. Low beep = ball near the bottom.
+#   SPEED  = ball distance. Fast beeps = ball close to me. Slow beeps = ball far away.
+#   VOLUME = ball distance. Loud = close to me. Quiet = far away.
+#   SOUND TYPE = ball direction. Clean "beep" = coming toward me. Buzzy "bzz" = going away to the opponent.
+#   "tss"  = ball is level with my paddle right now. Stay there.
+#   hollow beep = my paddle moved. Its pitch = my paddle's height, on the same scale as the ball.
+
+SAMPLE_RATE = 44100
+LOW_PITCH = 150       # Hz, ball at the bottom
+HIGH_PITCH = 2400     # Hz, ball at the top (4 octaves higher)
+FASTEST = 0.1         # seconds between ball beeps when the ball is at my paddle (10 a second)
+SLOWEST = 0.5         # seconds between ball beeps when the ball is at the opponent's paddle (2 a second)
+BEEP_LENGTH = 0.04    # seconds per ball beep
+LOUDEST = 0.6         # ball volume at my paddle
+QUIETEST = 0.03       # ball volume at the opponent's paddle (20 times quieter)
+LINED_UP = 25         # px: the host's hit zone around the paddle center
+EVENT_VOLUME = 0.4
+LEVEL_NAMES = {1: "easy", 2: "hard", 3: "insane"}
+
+# 0.03 s "tss" noise, added to the ball beep when the ball is level with my paddle
+TSS = np.random.uniform(-1, 1, 1323) * np.linspace(1, 0, 1323) * 0.35
+
+# Event sounds. Each is a list of (start Hz, end Hz, seconds). 0 Hz = silence. Or a .wav file.
+SOUNDS = {
+    "bounce_top":               [(2000, 1000, 0.06)],                  # high chirp down: top wall
+    "bounce_bottom":            [(150, 450, 0.06)],                    # low chirp up: bottom wall
+    "my_hit":                   "hit.wav",                             # I hit the ball
+    "opponent_hit":             [(700, 350, 0.08)],                    # falling thunk: opponent hit the ball
+    "i_missed":                 [(300, 80, 0.4)],                      # long low slide down: ball went out on my side
+    "they_missed":              [(600, 1500, 0.3)],                    # high slide up: ball went out on their side
+    "point_me":                 [(523, 523, 0.1), (784, 784, 0.2)],    # two notes up: I scored
+    "point_opponent":           [(392, 392, 0.1), (262, 262, 0.2)],    # two notes down: opponent scored
+    "freeze_me":                [(600, 600, 0.08), (450, 450, 0.08), (300, 300, 0.16)],    # three notes down: I'm frozen
+    "freeze_opponent":          [(300, 300, 0.08), (450, 450, 0.08), (600, 600, 0.16)],    # three notes up: opponent frozen
+    "bigpaddle_ready_me":       [(1000, 1000, 0.07), (0, 0, 0.05), (1000, 1000, 0.07)],    # high double beep: I can use big paddle
+    "bigpaddle_ready_opponent": [(250, 250, 0.07), (0, 0, 0.05), (250, 250, 0.07)],        # low double beep: opponent can
+    "powerup_over":             [(500, 500, 0.05)],                    # soft blip: powerup ended
+    "bigpaddle_on_me":          [(300, 1200, 0.3)],                    # rising whoosh: my big paddle is on
+    "bigpaddle_on_opponent":    [(200, 600, 0.3)],                     # lower whoosh: opponent's big paddle is on
+}
+
+def y_to_pitch(y):
+    """Higher ball = higher pitch."""
+    y = min(max(y, 0), 450)
+    return LOW_PITCH * (HIGH_PITCH / LOW_PITCH) ** ((450 - y) / 450)
+
+def distance_from_me(x):
+    """0 = ball at my paddle, 1 = ball at the opponent's paddle."""
+    return min(abs(x - MY_X) / 700, 1)
+
+def paddle_beep(y):
+    """My paddle: same pitch scale as the ball, but hollow-sounding so it's easy to tell apart."""
+    pitch = y_to_pitch(y)
+    return make_note(pitch, pitch, 0.04, 0.3) + make_note(3 * pitch, 3 * pitch, 0.04, 0.12)
+
+# Game state, kept up to date by the handlers below
+game_state = 0              # 0 = menu/paused, 1 = playing
+current_level = 1           # the host starts on level 1
+ball_x, ball_y = 400, 225
+my_paddle_y = 225
+last_beep_paddle_y = -1     # -1 so the first paddle beep always plays
+my_score, opponent_score = 0, 0
+# -------------------------------------#
+
 # GAME INFO
 
 # functions receiving messages from host
-# TODO: add audio output so you know what's going on in the game
 
-# /ball and /paddle arrive 60 times per second, so we only print every 30th one (about twice a second)
+# /ball and /paddle come 60 times a second, so only print every 30th
 ball_print_count = 0
 paddle_print_count = 0
 
 def on_receive_game(address, *args):
+    global game_state
     print("> [/game] game state: " + str(args[0]) + "   (0 = menu/paused, 1 = playing)")
-    # 0: menu, 1: game starts
+    if args[0] == 1:
+        speak("Game started")
+    elif game_state == 1:
+        speak("Paused")
+    else:
+        speak("Ready")
+    game_state = args[0]
 
 def on_receive_ball(address, *args):
-    global ball_print_count
+    global ball_print_count, ball_x, ball_y
+    ball_x, ball_y = args[0], args[1]
     ball_print_count = ball_print_count + 1
     if ball_print_count % 30 == 0:
         print("> [/ball] ball x, y: " + str(round(args[0])) + ", " + str(round(args[1])) + "   (x 0-800 left to right, y 0-450 top to bottom)")
 
 def on_receive_paddle(address, *args):
-    global paddle_print_count
+    global paddle_print_count, my_paddle_y
+    my_paddle_y = args[MY_NUMBER - 1]    # p1's paddle comes first, p2's second
     paddle_print_count = paddle_print_count + 1
     if paddle_print_count % 30 == 0:
         print("> [/paddle] paddle y: p1 = " + str(round(args[0])) + ", p2 = " + str(round(args[1])) + "   (0 = top, 450 = bottom)")
 
 def on_receive_hitpaddle(address, *args):
-    # example sound
-    hit()
     print("> [/hitpaddle] ball hit paddle " + str(args[0]) + "   (1 = left/p1, 2 = right/p2)")
+    play("my_hit" if args[0] == MY_NUMBER else "opponent_hit")
 
 def on_receive_ballout(address, *args):
     print("> [/ballout] ball went out side " + str(args[0]) + "   (1 = left, p2 scores; 2 = right, p1 scores)")
+    play("i_missed" if args[0] == MY_NUMBER else "they_missed")    # side 1 = p1's side, side 2 = p2's
 
 def on_receive_ballbounce(address, *args):
-    # example sound
-    hit()
     print("> [/ballbounce] ball bounced off wall " + str(args[0]) + "   (1 = top, 2 = bottom)")
+    play("bounce_top" if args[0] == 1 else "bounce_bottom")
 
 def on_receive_scores(address, *args):
+    global my_score, opponent_score
     print("> [/scores] p1 " + str(args[0]) + " vs. p2 " + str(args[1]))
+    time.sleep(0.05)    # let the "ball out" sound, sent just before this, play first
+    mine, theirs = args[MY_NUMBER - 1], args[2 - MY_NUMBER]
+    if mine > my_score:
+        play("point_me")
+    elif theirs > opponent_score:
+        play("point_opponent")
+    my_score, opponent_score = mine, theirs
+    speak("You " + str(mine) + ", them " + str(theirs))
 
 def on_receive_level(address, *args):
+    global current_level
     print("> [/level] level now: " + str(args[0]) + "   (1 = easy, 2 = hard, 3 = insane)")
+    current_level = args[0]
+    announce_level()
+
+def announce_level():
+    speak("Level " + LEVEL_NAMES[current_level])
 
 def on_receive_powerup(address, *args):
     print("> [/powerup] powerup now: " + str(args[0]) + "   (0 = none, 1 = p1 frozen, 2 = p2 frozen, 3 = p1 can use big paddle, 4 = p2 can use big paddle)")
-    # 1 - freeze p1
-    # 2 - freeze p2
-    # 3 - adds a big paddle to p1, not use
-    # 4 - adds a big paddle to p2, not use
+    kind = args[0]
+    if kind == 0:
+        play("powerup_over")
+    elif kind == MY_NUMBER:        # 1 freezes p1, 2 freezes p2
+        play("freeze_me")
+    elif kind <= 2:
+        play("freeze_opponent")
+    elif kind == MY_NUMBER + 2:    # 3 = big paddle for p1, 4 = for p2
+        play("bigpaddle_ready_me")
+    else:
+        play("bigpaddle_ready_opponent")
 
 def on_receive_p1_bigpaddle(address, *args):
     print("> [/p1bigpaddle] p1 has a big paddle now")
-    # when p1 activates their big paddle
+    play("bigpaddle_on_me" if MY_NUMBER == 1 else "bigpaddle_on_opponent")
 
 def on_receive_p2_bigpaddle(address, *args):
     print("> [/p2bigpaddle] p2 has a big paddle now")
-    # when p2 activates their big paddle
+    play("bigpaddle_on_me" if MY_NUMBER == 2 else "bigpaddle_on_opponent")
 
 def on_receive_hi(address, *args):
     print("> [/hi] opponent says hi!")
@@ -271,6 +374,83 @@ def hit():
 hit()
 # -------------------------------------#
 
+# AUDIO OUTPUT: plays the sounds set up at the top
+# -------------------------------------#
+def make_note(start_hz, end_hz, seconds, volume):
+    """A beep that slides from start_hz to end_hz. 0 Hz = silence."""
+    n = int(SAMPLE_RATE * seconds)
+    note = np.sin(2 * np.pi * np.cumsum(np.linspace(start_hz, end_hz, n)) / SAMPLE_RATE) * volume
+    fade = min(220, n // 2)    # 5 ms fade in and out, so no clicks
+    note[:fade] *= np.linspace(0, 1, fade)
+    note[n - fade:] *= np.linspace(1, 0, fade)
+    return note
+
+event_queue = queue.Queue()    # event sounds and speech wait here and play in order
+speech = None
+
+def play(name):
+    notes = SOUNDS[name]
+    if type(notes) == str:
+        playsound(notes, False)    # .wav file
+        return
+    sound = np.concatenate([make_note(start, end, secs, EVENT_VOLUME) for start, end, secs in notes])
+    event_queue.put(sound.astype(np.float32))
+
+def speak(text):
+    event_queue.put(text)
+
+def event_sound_loop():
+    global speech
+    while True:
+        item = event_queue.get()
+        if type(item) == str:
+            print("> [speak] " + item)
+            if speech is not None:
+                speech.terminate()    # stop old speech so it never piles up
+            speech = subprocess.Popen(["say", "-r", "220", item])
+        else:
+            event_stream.write(item.tobytes())
+
+def ball_and_paddle_sound_loop():
+    global last_beep_paddle_y
+    last_ball_x = ball_x
+    while True:
+        if game_state != 1:
+            time.sleep(0.05)    # silent when not playing
+            continue
+        # closer to me = louder and faster beeps
+        distance = distance_from_me(ball_x)
+        volume = LOUDEST - (LOUDEST - QUIETEST) * distance
+        cycle = np.zeros(int(SAMPLE_RATE * (FASTEST + (SLOWEST - FASTEST) * distance)), dtype=np.float32)
+
+        # ball beep: pitch = height
+        pitch = y_to_pitch(ball_y)
+        beep = make_note(pitch, pitch, BEEP_LENGTH, volume)
+        moved = ball_x - last_ball_x
+        last_ball_x = ball_x
+        coming = moved < 0 if MY_NUMBER == 1 else moved > 0    # p1 is on the left, p2 on the right
+        if not coming:
+            beep = np.clip(beep * 4, -volume, volume) * 0.6    # going away: squash the beep into a buzzy "bzz"
+        if abs(ball_y - my_paddle_y) < LINED_UP:
+            beep[:len(TSS)] += TSS    # compares where things are now, never predicts
+        cycle[:len(beep)] = beep
+
+        # paddle beep, in the gap after the ball beep, only when my paddle moved
+        if abs(my_paddle_y - last_beep_paddle_y) >= 2:
+            tone = paddle_beep(my_paddle_y)
+            start = int(SAMPLE_RATE * 0.05)
+            cycle[start:start + len(tone)] = tone
+            last_beep_paddle_y = my_paddle_y
+
+        ball_stream.write(cycle.tobytes())    # playing the cycle takes as long as the gap, which sets the beep speed
+
+# separate outputs for ball beeps and events, so they never cut each other off
+ball_stream = p.open(format=pyaudio.paFloat32, channels=1, rate=SAMPLE_RATE, output=True)
+event_stream = p.open(format=pyaudio.paFloat32, channels=1, rate=SAMPLE_RATE, output=True)
+threading.Thread(target=ball_and_paddle_sound_loop, daemon=True).start()
+threading.Thread(target=event_sound_loop, daemon=True).start()
+# -------------------------------------#
+
 # OSC connection
 # -------------------------------------#
 # used to send messages to host
@@ -304,6 +484,9 @@ client.send_message("/connect", player_ip)
 while True:
     m = input("> send: ")
     cmd = m.split(' ')
+    if m == "level":    # debug: say the current level (not sent to the host)
+        announce_level()
+        continue
     if len(cmd) == 2:
         client.send_message("/"+cmd[0], int(cmd[1]))
     if len(cmd) == 1:
