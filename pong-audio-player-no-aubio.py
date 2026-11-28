@@ -338,9 +338,16 @@ stream = p.open(format=pyaudio.paFloat32,
     channels=1, rate=44100, input=True,
     frames_per_buffer=1024)
 
+LOW_HZ, HIGH_HZ = 120, 350    # my hum range: lowest note = paddle bottom, highest = top
+QUIET = 0.01                  # quieter than this = silence, paddle holds still
+voice_pitch = 0               # smoothed hum pitch, used to calibrate
+
 def sense_microphone():
     global quit
     global debug
+    global voice_pitch
+    recent = []
+    sent_y = -100
     while not quit:
         data = stream.read(1024,exception_on_overflow=False)
         samples = np.frombuffer(data,dtype=np.float32)
@@ -349,14 +356,23 @@ def sense_microphone():
         if debug: 
             print("pitch: "+str(pitch) + " Hz")
             print("volume: "+str(volume) + " (not dB)")
+        if volume < QUIET or not 60 < pitch < 1000:
+            continue
+        recent = (recent + [pitch])[-5:]
+        voice_pitch = np.median(recent)    # median ignores sudden jumps
+        high = min(max(np.log(voice_pitch / LOW_HZ) / np.log(HIGH_HZ / LOW_HZ), 0), 1)
+        y = int(450 - 449 * high)          # high hum = top; never 0, the host ignores 0
+        if game_state == 1 and abs(y - sent_y) > 5:
+            client.send_message("/setpaddle", y)
+            sent_y = y
 # -------------------------------------#
 
 # speech recognition thread (hint: google API is very slow, if you want to use speech, you might consider switching to Sphinx!)
 # -------------------------------------#
-# start a thread to listen to speech
-speech_thread = threading.Thread(target=listen_to_speech, args=())
-speech_thread.daemon = True
-speech_thread.start()
+# off: humming controls the paddle instead
+# speech_thread = threading.Thread(target=listen_to_speech, args=())
+# speech_thread.daemon = True
+# speech_thread.start()
 
 # pitch & volume detection
 # -------------------------------------#
@@ -481,11 +497,19 @@ client.send_message("/connect", player_ip)
 # MAIN LOOP
 # manual input for debugging
 # -------------------------------------#
+print("> hum (mmm) low = paddle down, high = paddle up. To calibrate: hum your lowest note and type low, your highest and type high")
 while True:
     m = input("> send: ")
     cmd = m.split(' ')
     if m == "level":    # debug: say the current level (not sent to the host)
         announce_level()
+        continue
+    if m == "low" or m == "high":    # calibrate while humming
+        if m == "low":
+            LOW_HZ = voice_pitch
+        else:
+            HIGH_HZ = voice_pitch
+        print("> hum range: " + str(round(LOW_HZ)) + " to " + str(round(HIGH_HZ)) + " Hz")
         continue
     if len(cmd) == 2:
         client.send_message("/"+cmd[0], int(cmd[1]))
