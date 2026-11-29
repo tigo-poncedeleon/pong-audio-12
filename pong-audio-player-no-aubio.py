@@ -340,6 +340,7 @@ stream = p.open(format=pyaudio.paFloat32,
 
 LOW_HZ, HIGH_HZ = 120, 350    # my hum range: lowest note = paddle bottom, highest = top
 QUIET = 0.01                  # quieter than this = silence, paddle holds still
+GLIDE = 0.2                   # paddle moves 20% of the way to my hum each reading: smaller = smoother but slower
 voice_pitch = 0               # smoothed hum pitch, used to calibrate
 
 def sense_microphone():
@@ -347,7 +348,7 @@ def sense_microphone():
     global debug
     global voice_pitch
     recent = []
-    sent_y = -100
+    paddle_y = sent_y = 225
     while not quit:
         data = stream.read(1024,exception_on_overflow=False)
         samples = np.frombuffer(data,dtype=np.float32)
@@ -358,13 +359,14 @@ def sense_microphone():
             print("volume: "+str(volume) + " (not dB)")
         if volume < QUIET or not 60 < pitch < 1000:
             continue
-        recent = (recent + [pitch])[-5:]
+        recent = (recent + [pitch])[-7:]
         voice_pitch = np.median(recent)    # median ignores sudden jumps
         high = min(max(np.log(voice_pitch / LOW_HZ) / np.log(HIGH_HZ / LOW_HZ), 0), 1)
-        y = int(450 - 449 * high)          # high hum = top; never 0, the host ignores 0
-        if game_state == 1 and abs(y - sent_y) > 5:
-            client.send_message("/setpaddle", y)
-            sent_y = y
+        target = 450 - 449 * high          # high hum = top; never 0, the host ignores 0
+        paddle_y += (target - paddle_y) * GLIDE
+        if game_state == 1 and abs(int(paddle_y) - sent_y) >= 2:
+            sent_y = int(paddle_y)
+            client.send_message("/setpaddle", sent_y)
 # -------------------------------------#
 
 # speech recognition thread (hint: google API is very slow, if you want to use speech, you might consider switching to Sphinx!)
