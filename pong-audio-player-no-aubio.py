@@ -70,6 +70,25 @@ if __name__ == '__main__' :
     if (args.debug):
         debug = True
 
+# BOT: "python pong-audio-player-no-aubio.py bot" plays as p2, an opponent for p1.
+# It only moves its own paddle toward the ball, at a limited speed, so it can miss.
+BOT_SPEED = 2.5  # px per frame: lower = easier bot, higher = harder
+if mode == 'bot':
+    bot_client = udp_client.SimpleUDPClient(host_ip, host_port_2)
+    bot_y = 225
+
+    def bot_on_ball(address, x, y):
+        global bot_y
+        bot_y += min(max(y - bot_y, -BOT_SPEED), BOT_SPEED)
+        bot_client.send_message("/setpaddle", int(max(bot_y, 1)))    # the host ignores 0
+
+    bot_dispatcher = dispatcher.Dispatcher()
+    bot_dispatcher.map("/ball", bot_on_ball)
+    bot_server = osc_server.BlockingOSCUDPServer((player_ip, player_2_port), bot_dispatcher)
+    bot_client.send_message("/connect", player_ip)
+    print("> bot is playing as p2")
+    bot_server.serve_forever()
+
 # SOUNDS: change any sound here
 # -------------------------------------#
 # Which player am I?
