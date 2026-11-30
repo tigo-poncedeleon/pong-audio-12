@@ -155,10 +155,8 @@ def on_receive_game(address, *args):
     print("> [/game] game state: " + str(args[0]) + "   (0 = menu/paused, 1 = playing)")
     if args[0] == 1:
         speak("Game started")
-    elif game_state == 1:
-        speak("Paused")
     else:
-        speak("Ready")
+        speak(("Paused" if game_state == 1 else "Ready") + ". Say play, easy, hard, or insane.")
     game_state = args[0]
 
 def on_receive_ball(address, *args):
@@ -197,7 +195,7 @@ def on_receive_scores(address, *args):
     elif theirs > opponent_score:
         play("point_opponent")
     my_score, opponent_score = mine, theirs
-    speak("You " + str(mine) + ", them " + str(theirs))
+    announce_score()
 
 def on_receive_level(address, *args):
     global current_level
@@ -207,6 +205,31 @@ def on_receive_level(address, *args):
 
 def announce_level():
     speak("Level " + LEVEL_NAMES[current_level])
+
+def announce_score():
+    speak("You " + str(my_score) + ", them " + str(opponent_score))
+
+# voice and typed commands: word -> message to the host
+COMMANDS = {"play": ("/setgame", 1), "start": ("/setgame", 1), "pause": ("/setgame", 0), "menu": ("/setgame", 0),
+            "easy": ("/setlevel", 1), "hard": ("/setlevel", 2), "insane": ("/setlevel", 3),
+            "big": ("/setbigpaddle", 0), "hi": ("/hi", 0), "hello": ("/hi", 0), "hey": ("/hi", 0)}
+
+def command(text):
+    """Run a voice or typed command. Returns False if no command word was found."""
+    words = text.lower().split()
+    if "level" in words:
+        announce_level()
+        return True
+    if "score" in words:
+        announce_score()
+        return True
+    for word in words:
+        if word in COMMANDS:
+            client.send_message(*COMMANDS[word])
+            if COMMANDS[word][0] == "/hi":
+                speak("Hi sent")
+            return True
+    return False
 
 def on_receive_powerup(address, *args):
     print("> [/powerup] powerup now: " + str(args[0]) + "   (0 = none, 1 = p1 frozen, 2 = p2 frozen, 3 = p1 can use big paddle, 4 = p2 can use big paddle)")
@@ -232,6 +255,7 @@ def on_receive_p2_bigpaddle(address, *args):
 
 def on_receive_hi(address, *args):
     print("> [/hi] opponent says hi!")
+    speak("Hi received")
 
 dispatcher_player = dispatcher.Dispatcher()
 dispatcher_player.map("/hi", on_receive_hi)
@@ -256,28 +280,21 @@ dispatcher_player.map("/p2bigpaddle", on_receive_p2_bigpaddle)
 # example 1: speech recognition functions using google api
 # -------------------------------------#
 def listen_to_speech():
-    global quit
-    while not quit:
-        # obtain audio from the microphone
-        r = sr.Recognizer()
-        with sr.Microphone() as source:
-            print("[speech recognition] Say something!")
-            audio = r.listen(source)
-        # recognize speech using Google Speech Recognition
-        try:
-            # for testing purposes, we're just using the default API key
-            # to use another API key, use `r.recognize_google(audio, key="GOOGLE_SPEECH_RECOGNITION_API_KEY")`
-            # instead of `r.recognize_google(audio)`
-            recog_results = r.recognize_google(audio)
-            print("[speech recognition] Google Speech Recognition thinks you said \"" + recog_results + "\"")
-            # if recognizing quit and exit then exit the program
-            if recog_results == "play" or recog_results == "start":
-                print("heard start")
-                client.send_message('/g', 1)
-        except sr.UnknownValueError:
-            print("[speech recognition] Google Speech Recognition could not understand audio")
-        except sr.RequestError as e:
-            print("[speech recognition] Could not request results from Google Speech Recognition service; {0}".format(e))
+    # runs in its own thread, so the 1-2 s Google delay never slows the paddle
+    r = sr.Recognizer()
+    with sr.Microphone() as source:
+        r.adjust_for_ambient_noise(source)
+        while not quit:
+            audio = r.listen(source, phrase_time_limit=2)
+            try:
+                text = r.recognize_google(audio)
+            except sr.UnknownValueError:
+                continue
+            except sr.RequestError:
+                print("> [speech] no internet")
+                continue
+            print("> [heard] " + text)
+            command(text)
 # -------------------------------------#
 
 def volume_from_sound(frame):
@@ -371,10 +388,9 @@ def sense_microphone():
 
 # speech recognition thread (hint: google API is very slow, if you want to use speech, you might consider switching to Sphinx!)
 # -------------------------------------#
-# off: humming controls the paddle instead
-# speech_thread = threading.Thread(target=listen_to_speech, args=())
-# speech_thread.daemon = True
-# speech_thread.start()
+speech_thread = threading.Thread(target=listen_to_speech, args=())
+speech_thread.daemon = True
+speech_thread.start()
 
 # pitch & volume detection
 # -------------------------------------#
@@ -500,18 +516,18 @@ client.send_message("/connect", player_ip)
 # manual input for debugging
 # -------------------------------------#
 print("> hum (mmm) low = paddle down, high = paddle up. To calibrate: hum your lowest note and type low, your highest and type high")
+print("> say or type: hi, play, pause, easy, hard, insane, big paddle, level, score")
 while True:
     m = input("> send: ")
     cmd = m.split(' ')
-    if m == "level":    # debug: say the current level (not sent to the host)
-        announce_level()
-        continue
     if m == "low" or m == "high":    # calibrate while humming
         if m == "low":
             LOW_HZ = voice_pitch
         else:
             HIGH_HZ = voice_pitch
         print("> hum range: " + str(round(LOW_HZ)) + " to " + str(round(HIGH_HZ)) + " Hz")
+        continue
+    if command(m):    # same commands as voice: play, pause, easy, hi, level, score...
         continue
     if len(cmd) == 2:
         client.send_message("/"+cmd[0], int(cmd[1]))
