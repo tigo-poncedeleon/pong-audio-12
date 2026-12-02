@@ -112,6 +112,7 @@ connected = False
 hums = []            # recent hum pitches, for calibrating
 speech = None        # the "say" voice that is talking now
 talked_at = 0        # when the computer last talked
+last_said = ""       # what it said
 beeped_until = 0     # when the current event sound ends
 
 def y_to_pitch(y):
@@ -256,9 +257,14 @@ def send(address, value):
         if address == "/setlevel":
             speak("Level " + LEVEL_NAMES[value])
 
+SOUNDS_LIKE = {"paws": "pause", "pose": "pause", "pours": "pause", "paused": "pause", "pauses": "pause",
+               "levels": "level", "label": "level", "lever": "level", "labels": "level",
+               "health": "help", "helps": "help", "kelp": "help",
+               "scores": "score", "store": "score", "playing": "play", "plays": "play"}
+
 def command(text):
     """Run the command in text. Returns False if there is none."""
-    words = re.findall(r"[a-z]+", text.lower())
+    words = [SOUNDS_LIKE.get(word, word) for word in re.findall(r"[a-z]+", text.lower())]
     for word in words:
         if word in SEND:
             send(*SEND[word])
@@ -301,17 +307,24 @@ def listen_to_speech():
             audio = r.listen(source, phrase_time_limit=2)
             overlapped = time.time() - talked_at < 1.5    # the phrase overlapped the computer's voice
             try:
-                text = r.recognize_google(audio)
+                result = r.recognize_google(audio, show_all=True)    # all of Google's guesses, best first
             except sr.UnknownValueError:
                 continue
             except sr.RequestError:
                 print("> voice commands need internet: type them instead")
                 continue
-            if overlapped:
-                print("> ignored (computer was talking): " + text)
+            if not result:
                 continue
-            print("> heard: " + text)
-            command(text)
+            guesses = [guess["transcript"] for guess in result["alternative"]]
+            if overlapped:    # drop guesses that are just the computer's own words echoing back
+                said = set(re.findall(r"[a-z]+", last_said.lower()))
+                guesses = [g for g in guesses if not said & set(re.findall(r"[a-z]+", g.lower()))]
+            if not guesses:
+                print("> ignored (computer's own voice)")
+                continue
+            print("> heard: " + " / ".join(guesses))
+            if not any(command(guess) for guess in guesses):
+                print("> not a command")
 # -------------------------------------#
 
 # MICROPHONE: hum to move the paddle
@@ -431,11 +444,12 @@ def paddle_sound_loop():
         paddle_stream.write(tick.tobytes())
 
 def event_sound_loop():
-    global speech, beeped_until
+    global speech, beeped_until, last_said
     while True:
         item = event_queue.get()
         if type(item) == str:
             print("> say: " + item)
+            last_said = item
             if speech:
                 speech.terminate()    # the newest news wins
             try:
