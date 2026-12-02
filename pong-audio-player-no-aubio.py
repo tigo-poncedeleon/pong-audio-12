@@ -110,6 +110,9 @@ powerup = 0          # 0 = none, 1 or 2 = that player is frozen, 3 or 4 = p1 or 
 big_paddle = False   # my big paddle is on
 connected = False
 hums = []            # recent hum pitches, for calibrating
+speech = None        # the "say" voice that is talking now
+talked_at = 0        # when the computer last talked
+beeped_until = 0     # when the current event sound ends
 
 def y_to_pitch(y):
     """Higher on screen = higher pitch."""
@@ -119,6 +122,17 @@ def y_to_pitch(y):
 def lined_up():
     """The ball is level with my paddle. The host hits within 25 px, or 100 px with a big paddle."""
     return abs(ball_y - my_paddle_y) < (100 if big_paddle else 25)
+
+def talking():
+    return speech is not None and speech.poll() is None
+
+def from_speakers(pitch):
+    """Over speakers the mic hears the game: skip voice, events, and the ball and paddle pitches."""
+    if talking() or time.time() < beeped_until:
+        return True
+    if game_state != 1:
+        return False
+    return any(abs(pitch / y_to_pitch(y) - 1) < 0.08 for y in (ball_y, my_paddle_y))
 
 def make_note(start_hz, end_hz, seconds, volume):
     """A beep that slides from start_hz to end_hz."""
@@ -285,12 +299,16 @@ def listen_to_speech():
         r.adjust_for_ambient_noise(source)
         while True:
             audio = r.listen(source, phrase_time_limit=2)
+            overlapped = time.time() - talked_at < 1.5    # the phrase overlapped the computer's voice
             try:
                 text = r.recognize_google(audio)
             except sr.UnknownValueError:
                 continue
             except sr.RequestError:
                 print("> voice commands need internet: type them instead")
+                continue
+            if overlapped:
+                print("> ignored (computer was talking): " + text)
                 continue
             print("> heard: " + text)
             command(text)
@@ -347,7 +365,7 @@ def pitch_from_fft(frame, sample_rate):
     return freq
 
 def sense_microphone():
-    global hums
+    global hums, talked_at
     recent = []
     paddle_y = my_paddle_y
     step = PADDLE_SPEED * 1024 / 44100    # px per mic frame
@@ -357,7 +375,9 @@ def sense_microphone():
         volume = volume_from_sound(samples)
         if debug:
             print("pitch: " + str(round(pitch)) + " Hz, volume: " + str(round(volume, 3)))
-        if volume < QUIET or not 60 < pitch < 1000:
+        if talking():
+            talked_at = time.time()
+        if volume < QUIET or not 60 < pitch < 1000 or from_speakers(pitch):
             recent = []
             paddle_y = my_paddle_y    # silence: the paddle stays where the host has it
             continue
@@ -411,7 +431,7 @@ def paddle_sound_loop():
         paddle_stream.write(tick.tobytes())
 
 def event_sound_loop():
-    speech = None
+    global speech, beeped_until
     while True:
         item = event_queue.get()
         if type(item) == str:
@@ -423,6 +443,7 @@ def event_sound_loop():
             except FileNotFoundError:    # no "say" outside macOS: the printed text has to do
                 pass
         else:
+            beeped_until = time.time() + len(item) / SAMPLE_RATE + 0.1
             event_stream.write(item.tobytes())
 
 p = pyaudio.PyAudio()
